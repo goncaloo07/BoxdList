@@ -430,6 +430,7 @@ def app(_window, monkeypatch):
     _window.status.config(text="")
     _window._status_job = None
     _window.stop_pulse()
+    _window._cells_job = None
     return _window
     
 def test_warning_when_no_csv(app):
@@ -4960,3 +4961,341 @@ def test_clear_filters_resets_match_any(app, movies):
     app.genre_any.set(True)
     app.clear_filters()
     assert app.genre_any.get() is False
+    
+# ---------- imdb_url ----------
+@pytest.mark.parametrize("details, expected", [
+    ({"imdb_id": "tt0211915"}, "https://www.imdb.com/title/tt0211915/"),
+    ({"imdb_id": None}, None),               # TMDB has no id
+    ({"imdb_id": ""}, None),                 # empty text
+    ({"imdb_id": 123}, None),                # not even text
+    ({"imdb_id": ["tt1"]}, None),            # a list instead of text
+    ({"imdb_id": "abc"}, None),              # text, but not an IMDb id
+    ({"genres": ["Comedy"]}, None),          # saved before imdb_id existed
+    ({}, None),
+    (None, None),                            # no details yet
+    (dict(boxdlist.NOT_FOUND), None),        # TMDB does not know the movie
+])
+def test_imdb_url(details, expected):
+    assert boxdlist.imdb_url(details) == expected
+    
+# ---------- open on IMDb ----------
+def test_open_imdb_opens_the_page(app, movies, monkeypatch):
+    opened = fake_browser(monkeypatch)
+    app.set_movies(movies)
+    app.details_cache[boxdlist.movie_key(app.visible[0])] = {"imdb_id": "tt0211915"}
+    app.table.selection_set("0")
+    app.open_imdb()
+    assert opened == ["https://www.imdb.com/title/tt0211915/"]
+
+def test_open_imdb_without_details_shows_message(app, movies, monkeypatch):
+    opened = fake_browser(monkeypatch)
+    shown = []
+    monkeypatch.setattr(boxdlist.messagebox, "showinfo",
+                        lambda *args, **kwargs: shown.append(args))
+    app.set_movies(movies)
+    app.table.selection_set("0")   # no details in the cache
+    app.open_imdb()
+    assert opened == []
+    assert len(shown) == 1
+    assert shown[0][1] == "No IMDb page for this movie yet."
+
+def test_open_imdb_without_imdb_id_shows_message(app, movies, monkeypatch):
+    opened = fake_browser(monkeypatch)
+    shown = []
+    monkeypatch.setattr(boxdlist.messagebox, "showinfo",
+                        lambda *args, **kwargs: shown.append(args))
+    app.set_movies(movies)
+    # TMDB knows the movie but has no IMDb id
+    app.details_cache[boxdlist.movie_key(app.visible[0])] = {"imdb_id": None}
+    app.table.selection_set("0")
+    app.open_imdb()
+    assert opened == []
+    assert len(shown) == 1
+
+def test_open_imdb_without_selection_does_nothing(app, movies, monkeypatch):
+    opened = fake_browser(monkeypatch)
+    app.set_movies(movies)
+    app.open_imdb()
+    assert opened == []
+
+def test_right_click_menu_has_open_on_imdb(app):
+    # index() raises an error if the entry does not exist
+    assert app.menu.index("Open on IMDb") is not None
+    
+# ---------- sort by runtime and rating ----------
+def test_sort_by_runtime(movies):
+    result = sort_movies(movies, "runtime", False, runtime_cache(movies))
+    assert names(result) == ["Amélie", "Blade Runner", "Cidade de Deus", "No Year"]
+
+def test_sort_by_runtime_reversed_keeps_missing_at_the_end(movies):
+    # "No Year" has no runtime, so it stays last even when reversed
+    result = sort_movies(movies, "runtime", True, runtime_cache(movies))
+    assert names(result) == ["Cidade de Deus", "Blade Runner", "Amélie", "No Year"]
+
+def test_sort_by_runtime_puts_movies_without_details_at_the_end(movies):
+    cache = {boxdlist.movie_key(movies[2]): {"runtime": 120}}
+    result = sort_movies(movies, "runtime", False, cache)
+    assert names(result)[0] == "Cidade de Deus"
+    assert len(result) == 4
+
+def test_sort_by_runtime_without_cache_keeps_the_order(movies):
+    assert names(sort_movies(movies, "runtime", False)) == names(movies)
+
+def test_sort_by_rating(movies):
+    cache, ratings = rating_data(movies)
+    result = sort_movies(movies, "rating", False, cache, ratings)
+    assert names(result) == ["Cidade de Deus", "Blade Runner", "Amélie", "No Year"]
+
+def test_sort_by_rating_reversed_keeps_unrated_at_the_end(movies):
+    # "No Year" is marked (0.0, 0), so it has no rating
+    cache, ratings = rating_data(movies)
+    result = sort_movies(movies, "rating", True, cache, ratings)
+    assert names(result) == ["Amélie", "Blade Runner", "Cidade de Deus", "No Year"]
+
+def test_sort_by_rating_without_ratings_keeps_the_order(movies):
+    cache, _ = rating_data(movies)
+    assert names(sort_movies(movies, "rating", False, cache)) == names(movies)
+    
+# ---------- runtime and rating columns ----------
+def test_runtime_and_rating_are_table_columns():
+    ids = [c[0] for c in boxdlist.COLUMNS]
+    assert "runtime" in ids and "rating" in ids
+
+def test_saved_sort_by_the_new_columns_is_valid():
+    assert valid_sort_column("runtime") == "runtime"
+    assert valid_sort_column("rating") == "rating"
+    assert initial_sort({"sort_column": "rating", "reverse_order": True}) == ("rating", True)
+
+def test_table_shows_runtime_and_rating(app, movies):
+    app.set_movies(movies)
+    details_for_ui(app, movies)   # Amélie: 90 min, 8.0
+    app.update_list()
+    assert app.table.set("0", "runtime") == "1h 30min"
+    assert app.table.set("0", "rating") == "8.0"
+
+def test_table_shows_the_empty_mark_without_details(app, movies):
+    app.set_movies(movies)
+    details_for_ui(app, movies)
+    app.update_list()
+    # Cidade de Deus has no details
+    assert app.table.set("2", "runtime") == boxdlist.EMPTY
+    assert app.table.set("2", "rating") == boxdlist.EMPTY
+
+def test_sort_table_by_runtime_keeps_missing_at_the_end(app, movies):
+    app.set_movies(movies)
+    details_for_ui(app, movies)
+    app.sort("runtime")
+    assert table_names(app)[:2] == ["Amélie", "Blade Runner"]
+    assert len(table_names(app)) == 4
+
+def test_sort_table_by_rating_reversed_keeps_missing_at_the_end(app, movies):
+    app.set_movies(movies)
+    details_for_ui(app, movies)   # Amélie 8.0, Blade Runner 6.0
+    app.sort("rating")
+    app.sort("rating")            # second click reverses
+    assert table_names(app)[:2] == ["Amélie", "Blade Runner"]
+
+def test_refresh_cells_fills_the_new_data(app, movies):
+    app.set_movies(movies)
+    assert app.table.set("0", "runtime") == boxdlist.EMPTY
+    details_for_ui(app, movies)   # the details "arrive"
+    app.refresh_cells()
+    assert app.table.set("0", "runtime") == "1h 30min"
+    assert app.table.set("0", "rating") == "8.0"
+
+def cell_refreshes(scheduled, app):
+    return [ms for ms, func in scheduled if func == app.refresh_cells]
+
+def test_details_arriving_schedule_one_cells_update(app, movies, monkeypatch):
+    app.set_movies(movies)
+    scheduled = capture_after(app, monkeypatch)
+    app._cells_job = None
+    app._on_details_result(movies[0], DETAILS)
+    app._on_details_result(movies[1], DETAILS)
+    assert cell_refreshes(scheduled, app) == [boxdlist.DETAILS_REFRESH_MS]
+    assert refreshes(scheduled, app) == []   # no full rebuild needed
+    app._cells_job = None
+
+def test_details_arriving_while_sorted_by_runtime_rebuild_the_list(app, movies, monkeypatch):
+    app.set_movies(movies)
+    app.sort_column = "runtime"
+    scheduled = capture_after(app, monkeypatch)
+    app._on_details_result(movies[0], DETAILS)
+    assert refreshes(scheduled, app) == [boxdlist.DETAILS_REFRESH_MS]
+    assert cell_refreshes(scheduled, app) == []
+    app._refresh_job = None
+
+def test_on_close_cancels_the_pending_cells_update(app, monkeypatch):
+    monkeypatch.setattr(boxdlist, "read_config", lambda: {})
+    monkeypatch.setattr(boxdlist, "write_config", lambda data: None)
+    monkeypatch.setattr(app, "destroy", lambda: None)
+    cancelled = []
+    monkeypatch.setattr(app, "after_cancel", lambda job: cancelled.append(job))
+    app._cells_job = "job"
+    app.on_close()
+    assert "job" in cancelled
+    app._cells_job = None
+    
+# ---------- random_pool ----------
+def test_random_pool_uses_the_selection_when_several_are_selected(movies):
+    selected = [movies[0], movies[2]]
+    assert boxdlist.random_pool(movies, selected, None, None) == selected
+
+def test_random_pool_with_one_selected_uses_every_visible_movie(movies):
+    assert boxdlist.random_pool(movies, [movies[0]], None, None) == movies
+
+def test_random_pool_with_nothing_selected_uses_every_visible_movie(movies):
+    assert boxdlist.random_pool(movies, [], None, None) == movies
+
+def test_random_pool_keeps_the_old_pool_after_a_pick(movies):
+    # the pick selected only the winner, but the pool is still the old group
+    pool = [movies[0], movies[2]]
+    assert boxdlist.random_pool(movies, [movies[2]], pool, movies[2]) == pool
+
+def test_random_pool_forgets_the_old_pool_if_the_user_chose_another_movie(movies):
+    pool = [movies[0], movies[2]]
+    # the user clicked another movie by hand
+    assert boxdlist.random_pool(movies, [movies[1]], pool, movies[2]) == movies
+
+def test_random_pool_drops_movies_that_are_no_longer_visible(movies):
+    pool = [movies[0], movies[2]]
+    # a filter hid Cidade de Deus
+    result = boxdlist.random_pool(movies[:2], [movies[0]], pool, movies[0])
+    assert result == [movies[0]]
+
+def test_random_pool_falls_back_to_visible_if_the_pool_is_empty(movies):
+    pool = [movies[0], movies[2]]
+    visible = [movies[1]]   # none of the pool is shown anymore
+    assert boxdlist.random_pool(visible, [movies[0]], pool, movies[0]) == visible
+
+def test_random_pool_with_duplicates_uses_identity():
+    first, second = movie("Same"), movie("Same")
+    pool = [first, second]
+    # the last pick was 'first', and only 'first' is selected
+    assert boxdlist.random_pool(pool, [first], pool, first) == pool
+    # 'second' is selected but the last pick was 'first': new choice, no pool
+    assert boxdlist.random_pool([first, second], [second], pool, first) == [first, second]
+    
+# ---------- random pick among the selected movies ----------
+def test_random_with_several_selected_picks_only_among_them(app, movies):
+    app.set_movies(movies)
+    for _ in range(50):
+        app.table.selection_set("0", "2")   # Amélie and Cidade de Deus
+        app.random_movie()
+        assert app.last_randomized["name"] in ("Amélie", "Cidade de Deus")
+
+def test_random_keeps_the_group_after_the_first_pick(app, movies):
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()   # now only the winner is selected
+    for _ in range(50):
+        app.random_movie()
+        assert app.last_randomized["name"] in ("Amélie", "Cidade de Deus")
+
+def test_random_with_one_selected_picks_among_all(app, movies, monkeypatch):
+    monkeypatch.setattr(boxdlist.random, "choice", lambda seq: seq[-1])
+    app.set_movies(movies)
+    app.table.selection_set("0")
+    app.random_movie()
+    assert app.last_randomized["name"] == "No Year"   # the last of the whole list
+
+def test_random_forgets_the_group_if_the_user_selects_another_movie(app, movies, monkeypatch):
+    monkeypatch.setattr(boxdlist.random, "choice", lambda seq: seq[-1])
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()                 # Cidade de Deus
+    app.table.selection_set("1")       # the user clicks Blade Runner by hand
+    app.random_movie()
+    assert app.last_randomized["name"] == "No Year"   # not in the old group
+
+def test_random_group_is_forgotten_when_the_list_is_rebuilt(app, movies):
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()
+    assert app.last_pool is not None
+    app.update_list()   # same as typing in the search box
+    assert app.last_pool is None
+
+def test_random_with_everything_does_not_store_a_group(app, movies):
+    app.set_movies(movies)
+    app.random_movie()   # nothing selected
+    assert app.last_pool is None
+
+def test_set_movies_clears_the_random_group(app, movies):
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()
+    app.set_movies(movies)   # like importing a new CSV
+    assert app.last_pool is None
+    
+# ---------- rows of the random group in the table ----------
+def pool_rows(app):
+    # ids of the rows that have the pool tag
+    return [r for r in app.table.get_children()
+            if "pool" in app.table.item(r, "tags")]
+
+def test_random_from_a_selection_colors_the_group_rows(app, movies):
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")   # Amélie and Cidade de Deus
+    app.random_movie()
+    assert pool_rows(app) == ["0", "2"]
+
+def test_random_from_everything_colors_no_rows(app, movies):
+    app.set_movies(movies)
+    app.random_movie()
+    assert pool_rows(app) == []
+
+def test_group_rows_keep_the_alternating_background(app, movies):
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()
+    assert tuple(app.table.item("2", "tags")) == ("even", "pool")
+    assert tuple(app.table.item("1", "tags")) == ("odd",)
+
+def test_group_stays_colored_for_the_next_picks(app, movies):
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()
+    app.random_movie()
+    assert pool_rows(app) == ["0", "2"]
+
+def test_group_stays_colored_when_only_the_winner_is_selected(app, movies, monkeypatch):
+    fake_threads(monkeypatch)
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()
+    app.on_select()   # what Tk runs after the pick selected the winner
+    assert pool_rows(app) == ["0", "2"]
+
+def test_group_colors_go_away_when_the_user_selects_another_movie(app, movies, monkeypatch):
+    fake_threads(monkeypatch)
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()
+    app.table.selection_set("1")   # Blade Runner, not in the group
+    app.on_select()
+    assert pool_rows(app) == []
+    assert app.last_pool is None
+
+def test_group_colors_go_away_when_the_selection_is_cleared(app, movies, monkeypatch):
+    fake_threads(monkeypatch)
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()
+    app.clear_selection()
+    app.on_select()
+    assert pool_rows(app) == []
+
+def test_group_colors_go_away_when_the_list_is_rebuilt(app, movies):
+    app.set_movies(movies)
+    app.table.selection_set("0", "2")
+    app.random_movie()
+    app.update_list()   # same as typing in the search box
+    assert pool_rows(app) == []
+
+def test_set_pool_none_removes_the_colors(app, movies):
+    app.set_movies(movies)
+    app.set_pool([movies[0]])
+    assert pool_rows(app) == ["0"]
+    app.set_pool(None)
+    assert pool_rows(app) == []

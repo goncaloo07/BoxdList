@@ -6,6 +6,7 @@
 
 import csv
 import json
+from multiprocessing import pool
 import random
 import re
 import sys
@@ -37,10 +38,12 @@ def app_folder() -> Path:
     return Path(__file__).parent
 
 # ---------- Constants ----------
-# (internal id, header title, width in pixels)
-COLUMNS = (("name", "Movie", 440),
+COLUMNS = (("name", "Movie", 340),
            ("year", "Year", 70),
-           ("date", "Added", 110))
+           ("date", "Added", 110),
+           ("runtime", "Runtime", 100),
+           ("rating", "Rating", 70))
+DETAIL_SORT_COLUMNS = ("runtime", "rating")   
 MANDATORY = {"Date", "Name", "Year", "Letterboxd URI"}
 CONFIG_FILE = app_folder() / "data" / "boxdlist_config.json"
 SEARCH_DELAY_MS = 150  # wait after the last keypress before filtering
@@ -52,7 +55,7 @@ DETAILS_WIDTH = 260
 DEFAULT_SIZE = f"{760 + DETAILS_WIDTH}x600"
 VALID_SIZE = re.compile(r"\d{3,4}x\d{3,4}(\+-?\d+\+-?\d+)?")
 MIN_VISIBLE = 200
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 RELEASES_API = "https://api.github.com/repos/goncaloo07/BoxdList/releases/latest"
 DETAILS_API = "https://boxdlist-proxy.vercel.app/api/movie"
 POSTER_URL = "https://image.tmdb.org/t/p/w185"
@@ -241,12 +244,25 @@ def filter_complete(movies: list[dict]) -> list[dict]:
     """Keeps only the movies that have a year, date, and link."""
     return [m for m in movies if not is_incomplete(m)]
 
-def sort_movies(movies: list[dict], column: str | None,
-                reverse: bool) -> list[dict]:
+def sort_movies(movies: list[dict], column: str | None, reverse: bool,
+                cache: dict | None = None,
+                ratings: dict | None = None) -> list[dict]:
     """Returns a sorted copy; the original list is not modified."""
     if column is None:
         return list(movies)
-
+    cache = cache or {}
+    ratings = ratings or {}
+    # runtime and rating live in the details, not in the movie itself
+    if column in ("runtime", "rating"):
+        def number(m: dict):
+            details = cache.get(movie_key(m))
+            if column == "runtime":
+                return movie_runtime(details)
+            return movie_rating(details, ratings)
+        # movies without a value always go last, even when reversed
+        with_value = [m for m in movies if number(m) is not None]
+        missing = [m for m in movies if number(m) is None]
+        return sorted(with_value, key=number, reverse=reverse) + missing
     def key(f: dict):
         value = f[column]
         if column == "year":
@@ -254,7 +270,6 @@ def sort_movies(movies: list[dict], column: str | None,
         if column == "name":
             return normalize(value)
         return value.lower()                # YYYY-MM-DD dates sort as text
-
     return sorted(movies, key=key, reverse=reverse)
 
 
@@ -262,6 +277,22 @@ def pick_random(movies: list[dict], last: dict | None) -> dict:
     """Picks a random movie, avoiding repeating the last one (if possible)."""
     candidates = [f for f in movies if f is not last]
     return random.choice(candidates or movies)
+
+def random_pool(visible: list[dict], selected: list[dict],
+                last_pool: list[dict] | None, last: dict | None) -> list[dict]:
+    """The movies the random pick can choose from."""
+    # several movies selected: pick only among them
+    if len(selected) > 1:
+        return selected
+    # only the last winner is selected: keep using the group it came from
+    if last_pool and len(selected) == 1 and selected[0] is last:
+        shown = {id(m) for m in visible}   # id() is unique per object
+        # filters may have changed, so keep only what is still shown
+        still_here = [m for m in last_pool if id(m) in shown]
+        if still_here:
+            return still_here
+    # nothing special: every visible movie
+    return visible
 
 def count_movies_by_decade(movies: list[dict]) -> dict:
     """Counts how many movies there are by decade."""
@@ -488,6 +519,15 @@ def rating_line(details: dict, ratings: dict) -> str:
     entry = ratings.get(imdb_id)
     # format_rating gives "" for invalid values
     return format_rating(*entry) if entry else ""
+
+def imdb_url(details: dict | None) -> str | None:
+    """Link to the IMDb page of a movie, or None if there is no valid id."""
+    if details is None:
+        return None
+    imdb_id = details.get("imdb_id")
+    if isinstance(imdb_id, str) and imdb_id and imdb_id.startswith("tt"):
+        return f"https://www.imdb.com/title/{imdb_id}/"
+    return None
 
 def details_line(details: dict) -> str:
     """'Comedy, Romance · 2h 02min'. Leaves out whatever is missing."""
@@ -927,10 +967,12 @@ class App(TkinterDnD.Tk):
         self.visible: list[dict] = []    # filtered and sorted (what is seen)
         self.sort_column, self.reverse_order = initial_sort(config)
         self.last_randomized: dict | None = None
+        self.last_pool: list[dict] | None = None   # group of the last pick, when it came from a selection        
         self.update_version: str | None = None
         self.update_url: str | None = None
         self._search_job = None          # pending after() ID (debounce)
         self._refresh_job = None   # pending after() ID of the details refresh
+        self._cells_job = None   # pending after() ID of the runtime and rating cells update
         self.downloading = False   # True while the installer is being downloaded
         self.last_deleted: list[tuple[dict, int]] | None = None
         self.details_cache: dict[tuple[str, str], dict] = drop_expired_not_found(read_details_cache(), date.today())   # movie_key -> details that worked
@@ -1089,6 +1131,9 @@ class App(TkinterDnD.Tk):
         # Alternating row colors act as a soft divider between rows
         self.table.tag_configure("even", background=SURFACE)
         self.table.tag_configure("odd", background=ROW_ALT)
+        
+        # Rows that belong to the group of the last random pick
+        self.table.tag_configure("pool", foreground=BLUE)
 
         self.scrollbar = ttk.Scrollbar(middle, orient="vertical", command=self.table.yview)
         self.table.configure(yscrollcommand=self.scrollbar.set)
@@ -1191,6 +1236,7 @@ class App(TkinterDnD.Tk):
                             activebackground=GREEN, activeforeground=TEXT,
                             borderwidth=0, relief="flat")
         self.menu.add_command(label="Open in Letterboxd", command=self.open_link)
+        self.menu.add_command(label="Open on IMDb", command=self.open_imdb)
         self.menu.add_command(label="Copy name", command=self.copy_name)
         self.menu.add_command(label="Delete", command=self.delete_selected)
 
@@ -1693,17 +1739,20 @@ class App(TkinterDnD.Tk):
                                      self.ratings, rating_low, rating_high,
                                      match_any=self.genre_any.get())
         self.visible = sort_movies(
-            filtered, self.sort_column, self.reverse_order)
+                        filtered, self.sort_column, self.reverse_order,
+                        self.details_cache, self.ratings)
         if not any(m is self.last_randomized for m in self.visible):
             self.result.config(text="")
 
         self.table.delete(*self.table.get_children())
+        self.set_pool(None)   # the selection is lost when the table is rebuilt
         # iid = index in self.visible, to recover the selected movie
         for i, f in enumerate(self.visible):
             # Even rows are plain, odd rows are slightly lighter
             tag = "odd" if i % 2 else "even"
             self.table.insert("", "end", iid=str(i), tags=(tag,),
-                              values=(f["name"], f["year"] or EMPTY, f["date"] or EMPTY))
+                            values=(f["name"], f["year"] or EMPTY, f["date"] or EMPTY,
+                                *self.detail_cells(f)))
 
         self.update_counter()
         self.update_headers()
@@ -1717,11 +1766,14 @@ class App(TkinterDnD.Tk):
         return bool(self.selected_genres()) or any(v.get().strip() for v in fields)
 
     def schedule_details_refresh(self) -> None:
-        """Redraws the list soon, if a filter depends on data that just arrived."""
-        # a job already waiting will pick up this change too
-        if self._refresh_job is not None or not self.filters_use_details():
-            return
-        self._refresh_job = self.after(DETAILS_REFRESH_MS, self.refresh_filtered_list)
+        """Redraws soon, because details or ratings just arrived."""
+        if self.sort_column in DETAIL_SORT_COLUMNS or self.filters_use_details():
+            # the order or the rows can change, so the whole list is rebuilt
+            if self._refresh_job is None:
+                self._refresh_job = self.after(DETAILS_REFRESH_MS, self.refresh_filtered_list)
+        elif self._cells_job is None:
+            # only the new cells need text
+            self._cells_job = self.after(DETAILS_REFRESH_MS, self.refresh_cells)
 
     def refresh_filtered_list(self) -> None:
         """Rebuilds the list and keeps the selected movies selected."""
@@ -1733,6 +1785,21 @@ class App(TkinterDnD.Tk):
         rows = [str(i) for i, m in enumerate(self.visible) if id(m) in ids]
         if rows:
             self.table.selection_set(*rows)
+            
+    def detail_cells(self, movie: dict) -> tuple[str, str]:
+        """Runtime and rating texts for the table, or the empty mark."""
+        details = self.details_cache.get(movie_key(movie))
+        runtime = format_runtime(movie_runtime(details)) or EMPTY
+        rating = movie_rating(details, self.ratings)
+        return runtime, (f"{rating:.1f}" if rating is not None else EMPTY)
+
+    def refresh_cells(self) -> None:
+        """Fills the runtime and rating cells without rebuilding the table."""
+        self._cells_job = None
+        for i, m in enumerate(self.visible):
+            runtime, rating = self.detail_cells(m)
+            self.table.set(str(i), "runtime", runtime)
+            self.table.set(str(i), "rating", rating)
     
     def update_counter(self) -> None:
         """Shows 'visible / total' and, if any rows are selected, how many."""
@@ -1781,21 +1848,41 @@ class App(TkinterDnD.Tk):
         self.update_list()
 
     def random_movie(self) -> None:
+        """Picks a random movie and selects it in the table.
+        With several movies selected, it picks only among them, and keeps
+        using that group on the next picks (until the selection or the list changes).
+        """
         if not self.visible:
             messagebox.showinfo("BoxdList",
                                 "No movies to choose from. Import a CSV first.")
             return
-
-        f = pick_random(self.visible, self.last_randomized)
+        selected = [self.visible[int(i)] for i in self.table.selection()]
+        pool = random_pool(self.visible, selected, self.last_pool, self.last_randomized)
+        f = pick_random(pool, self.last_randomized)
         self.last_randomized = f
+        # remember the group only when it is a real selection, never "everything"
+        self.set_pool(None if pool is self.visible else pool)
         # find by identity, so duplicate movies map to the right row
         iid = str(next(i for i, m in enumerate(self.visible) if m is f))
-
         self.table.selection_set(iid)
         self.table.see(iid)
         year = f" ({f['year']})" if f["year"] else ""
         self.result.config(text=f["name"] + year)
         self.table.focus_set()
+        
+    def set_pool(self, pool: list[dict] | None) -> None:
+        """Remembers the group of the last random pick and colors its rows."""
+        self.last_pool = pool
+        self.update_pool_tags()
+        
+    def update_pool_tags(self) -> None:
+        """Gives the 'pool' tag to the rows of the group (and takes it from the others)."""
+        ids = {id(m) for m in self.last_pool or []}   # identity, so duplicates are safe
+        for iid in self.table.get_children():
+            i = int(iid)   # the row id is the index in self.visible
+            base = "odd" if i % 2 else "even"   # keep the alternating background
+            tags = (base, "pool") if id(self.visible[i]) in ids else (base,)
+            self.table.item(iid, tags=tags)
     
     def clear_selection(self) -> None:
         """Deselects the rows and takes the focus out of the filter boxes."""
@@ -1828,7 +1915,20 @@ class App(TkinterDnD.Tk):
             if not answer:
                 return
         for url in urls:
-            webbrowser.open(url)        
+            webbrowser.open(url)    
+            
+    def open_imdb(self) -> None:
+        """Opens the IMDb page of the selected movie."""
+        sel = self.table.selection()
+        if not sel:
+            return
+        movie = self.visible[int(sel[0])]
+        # the id lives in the details cache, so it can be missing if they have not loaded yet
+        url = imdb_url(self.details_cache.get(movie_key(movie)))
+        if url is None:
+            messagebox.showinfo("BoxdList", "No IMDb page for this movie yet.")
+            return
+        webbrowser.open(url)    
             
     def on_press(self, event) -> None:
         """Remembers the row where a drag starts (plain clicks only)."""
@@ -2071,6 +2171,10 @@ class App(TkinterDnD.Tk):
         self.details_failed.clear()   # a new selection may retry what failed
         self.posters_failed.clear()
         sel = self.table.selection()
+        # the group only lasts while the winner is the only movie selected
+        if self.last_pool is not None and not (
+                len(sel) == 1 and self.visible[int(sel[0])] is self.last_randomized):
+            self.set_pool(None)
         if not sel:
             self.details_target = None   # a late answer must not refill the panel
             self.summary_movies = []
@@ -2442,6 +2546,8 @@ class App(TkinterDnD.Tk):
             self.stop_pulse()
             if self._refresh_job is not None:
                 self.after_cancel(self._refresh_job)
+            if self._cells_job is not None:
+                self.after_cancel(self._cells_job)
             if self._fit_job is not None:
                 self.after_cancel(self._fit_job)
             self.destroy()

@@ -13,7 +13,7 @@ Import the CSV exported from Letterboxd and see your whole watchlist in one tabl
 - Filter by year range or by decade (the dropdown shows how many films each decade has)
 - Filter by when you added the film (last 7 days, last 30 days or last year)
 - Remembers the window size, its position and the sort order
-- Random pick from the films currently shown, never repeating the previous one
+- Random pick from the films currently shown, never repeating the previous one. If you select several films first, it picks only among those (the rest of the group is shown in blue)
 - Select a film to see its genres, runtime, synopsis and IMDb rating. After you import, the details are fetched in the background and saved on your computer, so they load instantly next time
 - Genre filter with an "Any" option: show films that have at least one of the chosen genres, instead of all of them
 - The film poster shows above the synopsis. It grows or shrinks with the window, and it hides when there is no room left, so the text always fits
