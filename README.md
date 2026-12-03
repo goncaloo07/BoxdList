@@ -8,7 +8,7 @@ Import the CSV exported from Letterboxd and see your whole watchlist in one tabl
 
 ## Features
 
-- Sortable table with title, year and the date you added each film
+- Sortable table with title, year, date, runtime or IMDb rating for each film
 - Search by title (ignores case and accents: `amelie` finds *Amélie*)
 - Filter by year range or by decade (the dropdown shows how many films each decade has)
 - Filter by when you added the film (last 7 days, last 30 days or last year)
