@@ -33,6 +33,7 @@ from PIL import Image, ImageTk
 import os
 import shutil
 import hashlib
+import http.client
   
 def app_folder() -> Path:
     """Folder of the .exe when frozen, or of this file when running the code."""
@@ -84,6 +85,7 @@ POSTER_WIDTH = 185    # same size as the "w185" images from TMDB
 POSTER_HEIGHT = 278   # posters are 2:3, so this is the grey block size
 POSTER_MIN_HEIGHT = 60   # below this the poster is hidden, the text matters more
 PANEL_MARGIN = 30        # space for the gaps between the labels of the panel
+DOWNLOAD_TIMEOUT = 15   # seconds without any data before a download gives up
 
 # Letterboxd-inspired palette
 BG = "#14181C"            # window background
@@ -412,12 +414,16 @@ def find_installer_url(release: dict) -> str | None:
     return None
 
 def download_file(url: str, target: Path) -> bool:
-    """Downloads 'url' into 'target'. Returns True if it worked."""
-    # saves what is at the address directly into the file
+    """Downloads 'url' into 'target'. Returns True if it worked.
+    Gives up if no data arrives for DOWNLOAD_TIMEOUT seconds.
+    """
     try:
-        urllib.request.urlretrieve(url, target)
+        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response, \
+                open(target, "wb") as f:
+            shutil.copyfileobj(response, f)   # copies in small pieces
         return True
-    except OSError:
+    except (OSError, ValueError, http.client.HTTPException):
+        target.unlink(missing_ok=True)   # a half downloaded file is useless
         return False
     
 def remove_movies(movies: list[dict], targets: list[dict]) -> list[dict]:

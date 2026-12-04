@@ -15,6 +15,7 @@ import io
 import gzip
 import json
 from pathlib import Path
+import http.client
 
 def movie(name, year="2000", date="2024-01-01", url="https://boxd.it/x"):
     # Small helper to build a movie dict with sensible defaults
@@ -762,20 +763,54 @@ def test_fetch_latest_release_network_error_returns_none(monkeypatch):
     monkeypatch.setattr(boxdlist.urllib.request, "urlopen", no_internet)
     assert fetch_latest_release() is None
 
+class CutStream(io.BytesIO):
+    """Gives some bytes, then the connection drops."""
+    def __init__(self):
+        super().__init__(b"partial")
+        self.reads = 0
+    def read(self, size=-1):
+        self.reads += 1
+        if self.reads > 1:
+            raise OSError("connection lost")
+        return super().read(size)
 
-def test_download_file_success(monkeypatch, tmp_path):
-    calls = []
-    # Fake download: only records what it was asked to download
-    monkeypatch.setattr(boxdlist.urllib.request, "urlretrieve",
-                        lambda url, target: calls.append((url, target)))
+def test_download_file_success_writes_the_bytes(monkeypatch, tmp_path):
+    monkeypatch.setattr(boxdlist.urllib.request, "urlopen",
+                        lambda url, timeout=None: io.BytesIO(b"file-content"))
     target = tmp_path / "setup.exe"
     assert download_file("https://x/setup.exe", target) is True
-    assert calls == [("https://x/setup.exe", target)]
+    assert target.read_bytes() == b"file-content"
+
+def test_download_file_uses_a_timeout(monkeypatch, tmp_path):
+    seen = []
+    def fake(url, timeout=None):
+        seen.append(timeout)
+        return io.BytesIO(b"x")
+    monkeypatch.setattr(boxdlist.urllib.request, "urlopen", fake)
+    download_file("https://x/setup.exe", tmp_path / "setup.exe")
+    assert seen == [boxdlist.DOWNLOAD_TIMEOUT]
 
 def test_download_file_failure_returns_false(monkeypatch, tmp_path):
-    def fail(url, target):
-        raise OSError("connection lost")
-    monkeypatch.setattr(boxdlist.urllib.request, "urlretrieve", fail)
+    monkeypatch.setattr(boxdlist.urllib.request, "urlopen",
+                        raises(OSError("connection lost")))
+    assert download_file("https://x/setup.exe", tmp_path / "setup.exe") is False
+
+def test_download_file_timeout_returns_false(monkeypatch, tmp_path):
+    # a stalled connection raises TimeoutError, which is a kind of OSError
+    monkeypatch.setattr(boxdlist.urllib.request, "urlopen",
+                        raises(TimeoutError("timed out")))
+    assert download_file("https://x/setup.exe", tmp_path / "setup.exe") is False
+
+def test_download_file_cut_connection_deletes_the_partial_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(boxdlist.urllib.request, "urlopen",
+                        lambda url, timeout=None: CutStream())
+    target = tmp_path / "setup.exe"
+    assert download_file("https://x/setup.exe", target) is False
+    assert not target.exists()
+
+def test_download_file_incomplete_read_returns_false(monkeypatch, tmp_path):
+    monkeypatch.setattr(boxdlist.urllib.request, "urlopen",
+                        raises(http.client.IncompleteRead(b"abc")))
     assert download_file("https://x/setup.exe", tmp_path / "setup.exe") is False
     
 def test_fetch_movie_details_returns_the_data(monkeypatch):
