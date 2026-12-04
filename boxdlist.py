@@ -86,6 +86,7 @@ POSTER_HEIGHT = 278   # posters are 2:3, so this is the grey block size
 POSTER_MIN_HEIGHT = 60   # below this the poster is hidden, the text matters more
 PANEL_MARGIN = 30        # space for the gaps between the labels of the panel
 DOWNLOAD_TIMEOUT = 15   # seconds without any data before a download gives up
+DETAILS_TIMEOUT = 10   # seconds to wait for the proxy (it can make a few TMDB calls)
 
 # Letterboxd-inspired palette
 BG = "#14181C"            # window background
@@ -380,7 +381,7 @@ def fetch_movie_details(name: str, year: str) -> dict | None:
         params["year"] = year   # some movies have no year
     url = f"{DETAILS_API}?{urllib.parse.urlencode(params)}"
     try:
-        with urllib.request.urlopen(url, timeout=5) as response:
+        with urllib.request.urlopen(url, timeout=DETAILS_TIMEOUT) as response:
             text = response.read().decode("utf-8")
         result = json.loads(text)
         if not isinstance(result, dict):

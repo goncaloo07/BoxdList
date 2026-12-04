@@ -882,6 +882,15 @@ def test_fetch_movie_details_encodes_ampersand_in_name(monkeypatch):
     seen = capture_urls(monkeypatch)
     boxdlist.fetch_movie_details("Tom & Jerry", "2021")
     assert "name=Tom+%26+Jerry" in seen[0]
+    
+def test_fetch_movie_details_waits_for_the_proxy_timeout(monkeypatch):
+    seen = []
+    def fake(url, timeout=None):
+        seen.append(timeout)
+        return FakeResponse(b"{}")
+    monkeypatch.setattr(boxdlist.urllib.request, "urlopen", fake)
+    boxdlist.fetch_movie_details("Amelie", "2001")
+    assert seen == [boxdlist.DETAILS_TIMEOUT]
 
 # ---------- build script ----------
 def test_set_app_version_changes_only_that_line(tmp_path):
