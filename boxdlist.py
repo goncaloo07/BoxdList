@@ -30,6 +30,9 @@ import gzip
 import math
 import io
 from PIL import Image, ImageTk
+import os
+import shutil
+import hashlib
   
 def app_folder() -> Path:
     """Folder of the .exe when frozen, or of this file when running the code."""
@@ -147,18 +150,43 @@ def load_movies(path: str) -> tuple[list[dict], int]:
     return movies, ignored
 
 def save_movies(path: str, movies: list[dict]) -> None:
-    """Writes the movies to a CSV that load_movies can read again."""
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=["Date", "Name", "Year", "Letterboxd URI"])
-        writer.writeheader()   # writes the first line with the column titles
-        for m in movies:
-            writer.writerow({
-                "Date": m["date"],
-                "Name": m["name"],
-                "Year": m["year"],
-                "Letterboxd URI": m["url"],
-            })
+    """Writes the movies to a CSV that load_movies can read again.
+    Writes to a temp file first, so a crash never leaves a half written CSV.
+    """
+    temp = Path(path + ".tmp")
+    try:
+        with open(temp, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=["Date", "Name", "Year", "Letterboxd URI"])
+            writer.writeheader()
+            for m in movies:
+                writer.writerow({
+                    "Date": m["date"],
+                    "Name": m["name"],
+                    "Year": m["year"],
+                    "Letterboxd URI": m["url"],
+                })
+        os.replace(temp, path)   # swaps the files in one step
+    except Exception:
+        temp.unlink(missing_ok=True)   # do not leave the temp file behind
+        raise
+    
+def file_hash(path: str) -> str | None:
+    """Fingerprint of a file's content, or None if it cannot be read."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
 
+def backup_csv(path: str, known_hash: str | None) -> None:
+    """Refreshes 'name.csv.bak' unless the file is the one this app saved last.
+    'known_hash' is the fingerprint saved after the last write.
+    """
+    source = Path(path)
+    if not source.is_file():
+        return
+    if file_hash(path) == known_hash:
+        return   # our own file: keep the older backup
+    shutil.copy2(source, source.with_name(source.name + ".bak"))
 
 def is_incomplete(movie: dict) -> bool:
     """True if year, date, or link is missing."""
@@ -2442,11 +2470,15 @@ class App(TkinterDnD.Tk):
         path = read_last_path()
         if not path:
             return True   # no CSV yet: nothing to save
+        config = read_config()
         try:
+            backup_csv(path, config.get("csv_hash"))   # safety copy if the file is new to us
             save_movies(path, movies)
         except OSError as error:
             messagebox.showerror(error_title, str(error))
             return False
+        config["csv_hash"] = file_hash(path)   # remember what we just wrote
+        write_config(config)
         return True
 
     def delete_selected(self) -> None:

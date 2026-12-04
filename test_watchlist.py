@@ -7,7 +7,7 @@ from boxdlist import (filter_movies, is_incomplete, load_movies, normalize,
                       sort_movies, year_as_int, year_range_error, valid_window_size, valid_sort_column,
                       valid_reverse_order, save_movies, is_newer, find_installer_url, fetch_latest_release, download_file, remove_movies,
                       count_new_movies, count_movies_by_decade, fit_on_screen, filter_recent, insert_movie, filter_complete,
-                      initial_sort, count_duplicates, format_runtime, details_line, read_ratings)
+                      initial_sort, count_duplicates, format_runtime, details_line, read_ratings, backup_csv, file_hash)
 import build
 from datetime import date, timedelta
 import urllib.error
@@ -405,6 +405,7 @@ def app(_window, monkeypatch):
     monkeypatch.setattr(boxdlist, "download_ratings", lambda: None)
     monkeypatch.setattr(boxdlist, "read_downloaded_ratings", lambda path, wanted: None)
     monkeypatch.setattr(boxdlist, "write_ratings_cache", lambda ratings, today: None)
+    monkeypatch.setattr(boxdlist, "write_config", lambda data: None)
     monkeypatch.setattr(_window, "executor", FakeExecutor())
     fake_threads(monkeypatch)
     _window.prefetch_total = 0
@@ -5299,3 +5300,77 @@ def test_set_pool_none_removes_the_colors(app, movies):
     assert pool_rows(app) == ["0"]
     app.set_pool(None)
     assert pool_rows(app) == []
+    
+# ---------- safe saving and backup ----------
+def test_file_hash_changes_with_the_content(tmp_path):
+    path = tmp_path / "w.csv"
+    path.write_text("a", encoding="utf-8")
+    first = boxdlist.file_hash(str(path))
+    path.write_text("b", encoding="utf-8")
+    assert boxdlist.file_hash(str(path)) != first
+
+def test_file_hash_missing_file_returns_none(tmp_path):
+    assert boxdlist.file_hash(str(tmp_path / "missing.csv")) is None
+
+def test_backup_csv_copies_a_file_it_does_not_know(tmp_path):
+    path = tmp_path / "w.csv"
+    path.write_text("data", encoding="utf-8")
+    backup_csv(str(path), None)
+    assert (tmp_path / "w.csv.bak").read_text(encoding="utf-8") == "data"
+
+def test_backup_csv_keeps_the_backup_when_the_file_is_ours(tmp_path):
+    path = tmp_path / "w.csv"
+    path.write_text("ours", encoding="utf-8")
+    (tmp_path / "w.csv.bak").write_text("first", encoding="utf-8")
+    backup_csv(str(path), boxdlist.file_hash(str(path)))
+    assert (tmp_path / "w.csv.bak").read_text(encoding="utf-8") == "first"
+
+def test_backup_csv_refreshes_when_the_file_changed_outside(tmp_path):
+    path = tmp_path / "w.csv"
+    path.write_text("fresh export", encoding="utf-8")
+    (tmp_path / "w.csv.bak").write_text("old", encoding="utf-8")
+    backup_csv(str(path), "hash-of-something-else")
+    assert (tmp_path / "w.csv.bak").read_text(encoding="utf-8") == "fresh export"
+
+def test_backup_csv_missing_file_does_nothing(tmp_path):
+    backup_csv(str(tmp_path / "missing.csv"), None)   # must not raise
+    assert not (tmp_path / "missing.csv.bak").exists()
+
+def fake_config(monkeypatch):
+    # a config that lives in a dict, so no real file is touched
+    store = {}
+    monkeypatch.setattr(boxdlist, "read_config", lambda: dict(store))
+    monkeypatch.setattr(boxdlist, "write_config",
+                        lambda data: (store.clear(), store.update(data)))
+    return store
+
+def test_second_delete_keeps_the_first_backup(app, movies, tmp_path, monkeypatch):
+    path = tmp_path / "w.csv"
+    save_movies(str(path), movies)
+    fake_config(monkeypatch)
+    monkeypatch.setattr(boxdlist, "read_last_path", lambda: str(path))
+    confirm_delete(monkeypatch)
+    app.set_movies(movies)
+    app.table.selection_set("0")
+    app.delete_selected()
+    app.table.selection_set("0")
+    app.delete_selected()
+    # the backup still has the original 4 movies
+    assert names(load_movies(str(tmp_path / "w.csv.bak"))[0]) == names(movies)
+
+def test_new_export_over_the_same_path_renews_the_backup(app, movies, tmp_path, monkeypatch):
+    path = tmp_path / "w.csv"
+    save_movies(str(path), movies)
+    fake_config(monkeypatch)
+    monkeypatch.setattr(boxdlist, "read_last_path", lambda: str(path))
+    confirm_delete(monkeypatch)
+    app.set_movies(movies)
+    app.table.selection_set("0")
+    app.delete_selected()
+    # a new export from Letterboxd replaces the file
+    fresh = [movie("Fresh 1"), movie("Fresh 2"), movie("Fresh 3")]
+    save_movies(str(path), fresh)
+    app.set_movies(fresh)
+    app.table.selection_set("0")
+    app.delete_selected()
+    assert names(load_movies(str(tmp_path / "w.csv.bak"))[0]) == names(fresh)
