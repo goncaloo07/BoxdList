@@ -107,7 +107,7 @@ python -m pytest
 
 ## Build the installer (Windows only)
 
-Requires [Inno Setup 7](https://jrsoftware.org/isinfo.php) and PyInstaller (`pip install pyinstaller`).
+Requires [Inno Setup 7](https://jrsoftware.org/isinfo.php) and the packages in `requirements.txt` (PyInstaller is included).
 
 Run:
 

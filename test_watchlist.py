@@ -180,6 +180,17 @@ def test_is_incomplete():
     assert is_incomplete(movie("A", year=""))
     assert is_incomplete(movie("A", date=""))
     assert is_incomplete(movie("A", url=""))
+    
+@pytest.mark.parametrize("link, expected", [
+    ("https://boxd.it/a", "https://boxd.it/a"),
+    ("http://boxd.it/a", "http://boxd.it/a"),
+    ("httpfoo", ""),          # starts with "http" but is not a link
+    ("http", ""),
+    ("ftp://x", ""),
+])
+def test_load_movies_link_needs_http_or_https(tmp_path, link, expected):
+    path = write_csv(tmp_path / "w.csv", [f"2024-01-01,Movie,2001,{link}"])
+    assert load_movies(path)[0][0]["url"] == expected
 
 # ---------- filter_movies ----------
 def test_filter_without_criteria_returns_everything(movies):
@@ -413,6 +424,11 @@ def app(_window, monkeypatch):
     _window.prefetch_done = 0
     # Back to a clean state before each test
     _window.withdraw()
+    _window.genre_vars.clear()
+    _window.last_pool = None
+    _window.overview_full = ""
+    for job in ("_refresh_job", "_cells_job", "_fit_job"):
+        setattr(_window, job, None)
     _window.set_movies([])
     _window.sort_column = None
     _window.reverse_order = False
@@ -3794,7 +3810,7 @@ def test_not_found_without_a_date_is_expired():
     # saved by an older version, so it is asked again once
     assert boxdlist.not_found_expired(dict(boxdlist.NOT_FOUND), TODAY_NF) is True
 
-def test_not_found_checked_recently_is_not_expired():
+def test_not_found_checked_at_the_limit_is_expired():
     assert boxdlist.not_found_expired(stamped(TODAY_NF - timedelta(days=5)), TODAY_NF) is True
 
 def test_not_found_one_day_before_the_limit_is_not_expired():
@@ -5418,3 +5434,60 @@ def test_new_export_over_the_same_path_renews_the_backup(app, movies, tmp_path, 
     app.table.selection_set("0")
     app.delete_selected()
     assert names(load_movies(str(tmp_path / "w.csv.bak"))[0]) == names(fresh)
+    
+# ---------- workers ignore a closed window ----------
+def window_is_gone_for(app, monkeypatch, error):
+    def gone(*args, **kwargs):
+        raise error("window closed")
+    monkeypatch.setattr(app, "after", gone)
+
+@pytest.mark.parametrize("error", [RuntimeError, tk.TclError])
+def test_details_worker_ignores_a_closed_window(app, movies, monkeypatch, error):
+    window_is_gone_for(app, monkeypatch, error)
+    app._details_worker(movies[0])   # must not raise
+
+@pytest.mark.parametrize("error", [RuntimeError, tk.TclError])
+def test_check_worker_ignores_a_closed_window(app, monkeypatch, error):
+    monkeypatch.setattr(boxdlist, "fetch_latest_release", lambda: {"tag_name": "v9.9.9"})
+    window_is_gone_for(app, monkeypatch, error)
+    app._check_worker()   # must not raise
+
+@pytest.mark.parametrize("error", [RuntimeError, tk.TclError])
+def test_download_worker_closed_window_deletes_the_installer(
+        app, tmp_path, monkeypatch, error):
+    target = tmp_path / "setup.exe"
+    target.write_bytes(b"installer")
+    monkeypatch.setattr(boxdlist, "download_file", lambda url, path: True)
+    window_is_gone_for(app, monkeypatch, error)
+    app._download_worker("https://x/setup.exe", target)   # must not raise
+    assert not target.exists()
+
+# ---------- no duplicate requests ----------
+def test_select_marks_the_movie_as_on_its_way(app, movies, monkeypatch):
+    fake_threads(monkeypatch)
+    app.set_movies(movies)
+    select_row(app, "0")
+    assert boxdlist.movie_key(app.visible[0]) in app.details_inflight
+
+def test_select_a_movie_already_on_its_way_starts_no_request(app, movies, monkeypatch):
+    started = fake_threads(monkeypatch)
+    app.set_movies(movies)
+    app.details_inflight.add(boxdlist.movie_key(movies[0]))   # the prefetch asked first
+    select_row(app, "0")
+    assert started == []
+    assert app.skeleton.winfo_manager() == "pack"   # still shows it is loading
+
+def test_answer_takes_the_movie_off_the_waiting_list_after_select(app, movies, monkeypatch):
+    fake_threads(monkeypatch)
+    app.set_movies(movies)
+    select_row(app, "0")
+    app._on_details_result(app.visible[0], DETAILS)
+    assert boxdlist.movie_key(app.visible[0]) not in app.details_inflight
+
+def test_answer_for_a_duplicate_copy_fills_the_panel(app, monkeypatch):
+    # the prefetch asked for the first copy, the user selected the second
+    fake_threads(monkeypatch)
+    app.set_movies([movie("Same", "2000"), movie("Same", "2000")])
+    select_row(app, "1")
+    app._on_details_result(app.visible[0], DETAILS)
+    assert panel_texts(app) == ("Same (2000)", "Comedy · 2h 02min", "A story.")

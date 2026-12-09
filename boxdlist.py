@@ -6,7 +6,6 @@
 
 import csv
 import json
-from multiprocessing import pool
 import random
 import re
 import sys
@@ -63,7 +62,6 @@ APP_VERSION = "1.2.3"
 RELEASES_API = "https://api.github.com/repos/goncaloo07/BoxdList/releases/latest"
 DETAILS_API = "https://boxdlist-proxy.vercel.app/api/movie"
 POSTER_URL = "https://image.tmdb.org/t/p/w185"
-POSTER_WORKERS = 4 
 RECENT_OPTIONS = {NO_FILTER: None, "Last 7 days": 7,
                   "Last 30 days": 30, "Last year": 365}
 MAX_OPEN_AT_ONCE = 5 # above this, ask before opening many pages
@@ -112,7 +110,6 @@ def normalize(text: str) -> str:
 
 def load_movies(path: str) -> tuple[list[dict], int]:
     """Reads the CSV and returns (movies, ignored_lines).
-
     Ignores rows without a name or with extra columns (cannot determine
     which field each value belongs to). Invalid years, dates, and links
     are left blank.
@@ -122,33 +119,29 @@ def load_movies(path: str) -> tuple[list[dict], int]:
     # utf-8-sig removes the BOM; newline="" is the recommended way for CSVs
     with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
-
         if not reader.fieldnames or not MANDATORY.issubset(reader.fieldnames):
             raise ValueError(
                 "The file does not appear to be a Letterboxd watchlist.\n"
                 "Expected columns: Date, Name, Year, Letterboxd URI")
-
         for row in reader:
             # Extra columns: csv stores them under the key None
             if None in row:
                 ignored += 1
                 continue
-
             name = (row.get("Name") or "").strip()
             if not name:
                 # completely blank lines do not count as errors
                 if any((v or "").strip() for v in row.values()):
                     ignored += 1
                 continue
-
             year = (row.get("Year") or "").strip()
-            date = (row.get("Date") or "").strip()
+            added = (row.get("Date") or "").strip()
             url = (row.get("Letterboxd URI") or "").strip()
             movies.append({
                 "name": name,
                 "year": year if VALID_YEAR.fullmatch(year) else "",
-                "date": date if VALID_DATE.fullmatch(date) else "",
-                "url": url if url.startswith("http") else "",
+                "date": added if VALID_DATE.fullmatch(added) else "",
+                "url": url if url.startswith(("http://", "https://")) else "",
             })
     return movies, ignored
 
@@ -1618,13 +1611,18 @@ class App(TkinterDnD.Tk):
 
     def _check_worker(self) -> None:
         release = fetch_latest_release()
-        # tkinter is not thread safe: hand the result to the main thread
-        self.after(0, self._on_update_result, release)
+        try:
+            # tkinter is not thread safe: hand the result to the main thread
+            self.after(0, self._on_update_result, release)
+        except (RuntimeError, tk.TclError):
+            pass   # the window was closed while we were waiting
      
     def _details_worker(self, movie: dict) -> None:
-        details = fetch_movie_details(movie["name"], movie["year"])   # slow part, runs in the background
-        # tkinter is not thread safe: hand the result to the main thread
-        self.after(0, self._on_details_result, movie, details)
+        details = fetch_movie_details(movie["name"], movie["year"])
+        try:
+            self.after(0, self._on_details_result, movie, details)
+        except (RuntimeError, tk.TclError):
+            pass   # the window was closed while we were waiting
     
     def _on_details_result(self, movie: dict, details: dict | None) -> None:
         """Runs on the main thread when the proxy answered (or failed)."""
@@ -1641,13 +1639,15 @@ class App(TkinterDnD.Tk):
         if self.summary_movies:
             self.render_summary()   # several movies selected: refresh the list
             return
-        if movie is not self.details_target:
+        target = self.details_target
+        # compare by name+year, because a duplicate is a different object
+        if target is None or movie_key(target) != movie_key(movie):
             return   # the user already picked something else
         if details:
-            self.show_details(movie, details)
-            self.request_poster(movie, details)   # now we know the poster path
+            self.show_details(target, details)
+            self.request_poster(target, details)   # now we know the poster path
         else:
-            self.show_message(movie, "Could not load details.")
+            self.show_message(target, "Could not load details.")
     
     def _on_update_result(self, release: dict | None) -> None:
         if not release:
@@ -1693,9 +1693,11 @@ class App(TkinterDnD.Tk):
         self.on_close()
         
     def _download_worker(self, url: str, target: Path) -> None:
-        ok = download_file(url, target)   # slow part, runs in the background
-        # tkinter is not thread safe: hand the result to the main thread
-        self.after(0, self._on_download_done, ok, target)
+        ok = download_file(url, target)
+        try:
+            self.after(0, self._on_download_done, ok, target)
+        except (RuntimeError, tk.TclError):
+            target.unlink(missing_ok=True)   # nobody will run the installer, so remove it
 
     def _on_download_done(self, ok: bool, target: Path) -> None:
         self.downloading = False
@@ -2236,9 +2238,13 @@ class App(TkinterDnD.Tk):
             self.show_details(movie, cached)   # no network needed
             self.request_poster(movie, cached)
             return
+        key = movie_key(movie)
         self.show_skeleton(movie)
-        threading.Thread(target=self._details_worker, args=(movie,),
-                         daemon=True).start()
+        # only ask if nobody is already asking for this movie
+        if key not in self.details_inflight:
+            self.details_inflight.add(key)
+            threading.Thread(target=self._details_worker, args=(movie,),
+                             daemon=True).start()
 
     def clear_details(self) -> None:
         """Empties the panel (nothing selected)."""
