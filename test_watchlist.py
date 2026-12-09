@@ -5491,3 +5491,67 @@ def test_answer_for_a_duplicate_copy_fills_the_panel(app, monkeypatch):
     select_row(app, "1")
     app._on_details_result(app.visible[0], DETAILS)
     assert panel_texts(app) == ("Same (2000)", "Comedy · 2h 02min", "A story.")
+    
+# ---------- the refresh keeps the list steady ----------
+def filtered_app(app, movies):
+    # Amélie (90 min) and Blade Runner (120 min) both pass a 130 minute limit
+    app.set_movies(movies)
+    details_for_ui(app, movies)
+    app.runtime_max.set("130")
+    app.update_list()   # also cancels the pending search timer
+
+def test_refresh_does_not_rebuild_when_nothing_changed(app, movies, monkeypatch):
+    filtered_app(app, movies)
+    rebuilt = []
+    monkeypatch.setattr(app, "update_list", lambda: rebuilt.append(1))
+    app.refresh_filtered_list()
+    assert rebuilt == []
+
+def test_refresh_without_changes_still_updates_the_cells(app, movies):
+    filtered_app(app, movies)
+    assert app.table.set("0", "runtime") == "1h 30min"
+    app.details_cache[boxdlist.movie_key(app.visible[0])]["runtime"] = 100
+    app.refresh_filtered_list()
+    assert app.table.set("0", "runtime") == "1h 40min"
+
+def test_refresh_without_changes_keeps_the_selection(app, movies, monkeypatch):
+    fake_threads(monkeypatch)
+    filtered_app(app, movies)
+    app.table.selection_set("1")
+    app.refresh_filtered_list()
+    assert app.table.selection() == ("1",)
+
+def test_refresh_rebuilds_when_the_list_changed(app, movies, monkeypatch):
+    filtered_app(app, movies)
+    app.runtime_max.set("100")   # Blade Runner (120 min) no longer matches
+    rebuilt = []
+    original = app.update_list
+    monkeypatch.setattr(app, "update_list",
+                        lambda: (rebuilt.append(1), original()))
+    app.refresh_filtered_list()
+    assert rebuilt == [1]
+    assert table_names(app) == ["Amélie"]
+
+def test_refresh_rebuild_puts_the_scroll_back(app, movies, monkeypatch):
+    filtered_app(app, movies)
+    moved = []
+    monkeypatch.setattr(app.table, "yview", lambda *args: (0.4, 0.6))
+    monkeypatch.setattr(app.table, "yview_moveto", lambda fraction: moved.append(fraction))
+    app.runtime_max.set("100")   # forces a rebuild
+    app.refresh_filtered_list()
+    assert moved == [0.4]
+
+def test_refresh_without_changes_does_not_touch_the_scroll(app, movies, monkeypatch):
+    filtered_app(app, movies)
+    moved = []
+    monkeypatch.setattr(app.table, "yview_moveto", lambda fraction: moved.append(fraction))
+    app.refresh_filtered_list()
+    assert moved == []
+
+def test_build_visible_does_not_touch_the_table(app, movies):
+    app.set_movies(movies)
+    app.search.set("blade")
+    before = table_names(app)
+    result = app.build_visible()
+    assert names(result) == ["Blade Runner"]
+    assert table_names(app) == before   # the table only changes in update_list

@@ -1744,13 +1744,9 @@ class App(TkinterDnD.Tk):
         if self._search_job is not None:
             self.after_cancel(self._search_job)
         self._search_job = self.after(SEARCH_DELAY_MS, self.update_list)
-
-    def update_list(self) -> None:
-        """Filters, sorts (without touching original list) and rebuilds the table."""
-        if self._search_job is not None:
-            self.after_cancel(self._search_job)
-            self._search_job = None
-
+        
+    def build_visible(self) -> list[dict]:
+        """Filters and sorts the movies. Does not touch the table."""
         # Show a message if the year fields are invalid or in the wrong order
         self.year_error.config(
             text=year_range_error(self.year_min.get(), self.year_max.get()) or "")
@@ -1775,12 +1771,17 @@ class App(TkinterDnD.Tk):
                                      runtime_low, runtime_high,
                                      self.ratings, rating_low, rating_high,
                                      match_any=self.genre_any.get())
-        self.visible = sort_movies(
-                        filtered, self.sort_column, self.reverse_order,
-                        self.details_cache, self.ratings)
+        return sort_movies(filtered, self.sort_column, self.reverse_order,
+                           self.details_cache, self.ratings)
+
+    def update_list(self) -> None:
+        """Filters, sorts (without touching original list) and rebuilds the table."""
+        if self._search_job is not None:
+            self.after_cancel(self._search_job)
+            self._search_job = None
+        self.visible = self.build_visible()
         if not any(m is self.last_randomized for m in self.visible):
             self.result.config(text="")
-
         self.table.delete(*self.table.get_children())
         self.set_pool(None)   # the selection is lost when the table is rebuilt
         # iid = index in self.visible, to recover the selected movie
@@ -1790,7 +1791,6 @@ class App(TkinterDnD.Tk):
             self.table.insert("", "end", iid=str(i), tags=(tag,),
                             values=(f["name"], f["year"] or EMPTY, f["date"] or EMPTY,
                                 *self.detail_cells(f)))
-
         self.update_counter()
         self.update_headers()
         self.update_warning()
@@ -1813,15 +1813,24 @@ class App(TkinterDnD.Tk):
             self._cells_job = self.after(DETAILS_REFRESH_MS, self.refresh_cells)
 
     def refresh_filtered_list(self) -> None:
-        """Rebuilds the list and keeps the selected movies selected."""
+        """Updates the list after new details arrived, rebuilding only if needed."""
         self._refresh_job = None
+        new_visible = self.build_visible()
+        # same movies in the same order: only the cell texts can have changed
+        unchanged = (len(new_visible) == len(self.visible)
+                     and all(a is b for a, b in zip(new_visible, self.visible)))
+        if unchanged:
+            self.refresh_cells()
+            return
         selected = [self.visible[int(i)] for i in self.table.selection()]
+        top = self.table.yview()[0]   # scroll position, from 0 (top) to 1 (bottom)
         self.update_list()   # this clears the selection
         # the row ids changed, so find the same movies again (by identity)
         ids = {id(m) for m in selected}
         rows = [str(i) for i, m in enumerate(self.visible) if id(m) in ids]
         if rows:
             self.table.selection_set(*rows)
+        self.table.yview_moveto(top)   # go back to where the user was
             
     def detail_cells(self, movie: dict) -> tuple[str, str]:
         """Runtime and rating texts for the table, or the empty mark."""
