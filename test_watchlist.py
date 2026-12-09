@@ -5555,3 +5555,63 @@ def test_build_visible_does_not_touch_the_table(app, movies):
     result = app.build_visible()
     assert names(result) == ["Blade Runner"]
     assert table_names(app) == before   # the table only changes in update_list
+    
+# ---------- safe saving of the details cache ----------
+def test_details_cache_save_leaves_no_temp_file(tmp_path, monkeypatch):
+    path = cache_file(tmp_path, monkeypatch)
+    boxdlist.write_details_cache({("A", "2000"): {"runtime": 90}})
+    assert path.exists()
+    assert not (tmp_path / "cache.json.tmp").exists()
+
+def test_details_cache_failed_save_keeps_the_old_file(tmp_path, monkeypatch):
+    cache_file(tmp_path, monkeypatch)
+    boxdlist.write_details_cache({("Old", "1999"): {"runtime": 90}})
+    def fail(source, target):
+        raise OSError("disk full")
+    monkeypatch.setattr(boxdlist.os, "replace", fail)
+    boxdlist.write_details_cache({("New", "2000"): {"runtime": 100}})   # must be silent
+    # the old data is still readable, and no temp file is left behind
+    assert boxdlist.read_details_cache() == {("Old", "1999"): {"runtime": 90}}
+    assert not (tmp_path / "cache.json.tmp").exists()
+
+# ---------- the prefetch saves the cache now and then ----------
+def capture_cache_saves(monkeypatch):
+    # Fake write_details_cache that only records what it was asked to save
+    saved = []
+    monkeypatch.setattr(boxdlist, "write_details_cache",
+                        lambda cache: saved.append(dict(cache)))
+    return saved
+
+def test_prefetch_saves_the_cache_every_few_answers(app, movies, monkeypatch):
+    saved = capture_cache_saves(monkeypatch)
+    monkeypatch.setattr(boxdlist, "DETAILS_SAVE_EVERY", 2)
+    app.prefetch_total = 10   # more answers are still coming
+    app.prefetch_done = 0
+    for m in movies:   # 4 answers
+        app._on_prefetch_result(m, DETAILS_WITH_ID)
+    assert len(saved) == 2   # after the 2nd and after the 4th
+    assert boxdlist.movie_key(movies[1]) in saved[0]   # the answer is saved before the count
+
+def test_prefetch_saves_when_the_last_answer_arrives(app, movies, monkeypatch):
+    saved = capture_cache_saves(monkeypatch)
+    app.prefetch_total = 3
+    app.prefetch_done = 0
+    for m in movies[:3]:
+        app._on_prefetch_result(m, DETAILS_WITH_ID)
+    assert len(saved) == 1   # 50 is far away, so only the last answer saves
+
+def test_prefetch_does_not_save_in_the_middle(app, movies, monkeypatch):
+    saved = capture_cache_saves(monkeypatch)
+    app.prefetch_total = 5
+    app.prefetch_done = 0
+    app._on_prefetch_result(movies[0], DETAILS_WITH_ID)
+    assert saved == []
+
+def test_prefetch_failed_answers_also_count_for_the_save(app, movies, monkeypatch):
+    saved = capture_cache_saves(monkeypatch)
+    monkeypatch.setattr(boxdlist, "DETAILS_SAVE_EVERY", 2)
+    app.prefetch_total = 10
+    app.prefetch_done = 0
+    app._on_prefetch_result(movies[0], None)
+    app._on_prefetch_result(movies[1], None)
+    assert len(saved) == 1

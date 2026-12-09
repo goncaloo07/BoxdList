@@ -85,6 +85,7 @@ POSTER_MIN_HEIGHT = 60   # below this the poster is hidden, the text matters mor
 PANEL_MARGIN = 30        # space for the gaps between the labels of the panel
 DOWNLOAD_TIMEOUT = 15   # seconds without any data before a download gives up
 DETAILS_TIMEOUT = 10   # seconds to wait for the proxy (it can make a few TMDB calls)
+DETAILS_SAVE_EVERY = 50   # save the details cache after this many answers
 
 # Letterboxd-inspired palette
 BG = "#14181C"            # window background
@@ -878,12 +879,22 @@ def read_details_cache() -> dict:
             cache[text_to_key(text)] = details
     return cache
 
+def write_text_safely(path: Path, text: str) -> None:
+    """Writes to a temp file first, then swaps it in, so a crash never leaves half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        temp.write_text(text, encoding="utf-8")
+        os.replace(temp, path)   # swaps the files in one step
+    except OSError:
+        temp.unlink(missing_ok=True)   # do not leave the temp file behind
+        raise
+
 def write_details_cache(cache: dict) -> None:
     """Saves the details to disk. Not critical, so errors are ignored."""
     data = {key_to_text(k): v for k, v in cache.items()}
     try:
-        DETAILS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        DETAILS_CACHE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        write_text_safely(DETAILS_CACHE_FILE, json.dumps(data, ensure_ascii=False))
     except OSError:
         pass  # the app still works without the cache
 
@@ -2359,6 +2370,10 @@ class App(TkinterDnD.Tk):
         """Runs on the main thread when one prefetch request answered or failed."""
         self._on_details_result(movie, details)
         self.prefetch_done += 1
+        # save now and then, so a crash does not lose a long import
+        if (self.prefetch_done % DETAILS_SAVE_EVERY == 0
+                or self.prefetch_done >= self.prefetch_total):
+            write_details_cache(self.details_cache)
         if self.prefetch_done >= self.prefetch_total:
             self.show_status("Details ready")
             self.update_ratings()
