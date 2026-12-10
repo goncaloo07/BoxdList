@@ -58,7 +58,7 @@ DETAILS_WIDTH = 260
 DEFAULT_SIZE = f"{760 + DETAILS_WIDTH}x600"
 VALID_SIZE = re.compile(r"\d{3,4}x\d{3,4}(\+-?\d+\+-?\d+)?")
 MIN_VISIBLE = 200
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 RELEASES_API = "https://api.github.com/repos/goncaloo07/BoxdList/releases/latest"
 DETAILS_API = "https://boxdlist-proxy.vercel.app/api/movie"
 POSTER_URL = "https://image.tmdb.org/t/p/w185"
@@ -86,6 +86,7 @@ PANEL_MARGIN = 30        # space for the gaps between the labels of the panel
 DOWNLOAD_TIMEOUT = 15   # seconds without any data before a download gives up
 DETAILS_TIMEOUT = 10   # seconds to wait for the proxy (it can make a few TMDB calls)
 DETAILS_SAVE_EVERY = 50   # save the details cache after this many answers
+VALID_DIGEST = re.compile(r"sha256:([0-9a-f]{64})", re.IGNORECASE) # GitHub writes the hash
 
 # Letterboxd-inspired palette
 BG = "#14181C"            # window background
@@ -408,6 +409,19 @@ def find_installer_url(release: dict) -> str | None:
             return release_asset.get("browser_download_url")
     return None
 
+def find_installer_hash(release: dict) -> str | None:
+    """SHA256 that GitHub saved for BoxdListSetup.exe, or None if it is missing."""
+    for release_asset in release.get("assets", []):
+        if release_asset.get("name") != "BoxdListSetup.exe":
+            continue
+        digest = release_asset.get("digest")
+        if not isinstance(digest, str):
+            return None   # very old release, or a strange value
+        match = VALID_DIGEST.fullmatch(digest)
+        # lowercase, the same format file_hash gives
+        return match.group(1).lower() if match else None
+    return None
+
 def download_file(url: str, target: Path) -> bool:
     """Downloads 'url' into 'target'. Returns True if it worked.
     Gives up if no data arrives for DOWNLOAD_TIMEOUT seconds.
@@ -420,6 +434,13 @@ def download_file(url: str, target: Path) -> bool:
     except (OSError, ValueError, http.client.HTTPException):
         target.unlink(missing_ok=True)   # a half downloaded file is useless
         return False
+    
+def verify_file(path: Path, expected: str | None) -> bool:
+    """True if the file's SHA256 is 'expected'. A file that does not match is deleted."""
+    if expected and file_hash(str(path)) == expected:
+        return True
+    path.unlink(missing_ok=True)
+    return False
     
 def remove_movies(movies: list[dict], targets: list[dict]) -> list[dict]:
     """Returns a new list without any of the 'targets'."""
@@ -1009,6 +1030,7 @@ class App(TkinterDnD.Tk):
         self.last_pool: list[dict] | None = None   # group of the last pick, when it came from a selection        
         self.update_version: str | None = None
         self.update_url: str | None = None
+        self.update_hash: str | None = None   # SHA256 of the installer, from GitHub
         self._search_job = None          # pending after() ID (debounce)
         self._refresh_job = None   # pending after() ID of the details refresh
         self._cells_job = None   # pending after() ID of the runtime and rating cells update
@@ -1667,6 +1689,7 @@ class App(TkinterDnD.Tk):
             return  # no new version available
         self.update_version = release.get("tag_name", "").lstrip("v")
         self.update_url = find_installer_url(release)
+        self.update_hash = find_installer_hash(release)
         self.ask_update()
         
     def ask_update(self) -> None:
@@ -1682,11 +1705,17 @@ class App(TkinterDnD.Tk):
             messagebox.showerror("Update Error", "Could not find the installer link.")
             self.show_update_label("Update pending")
             return
+        if not self.update_hash:
+            # without the hash there is no way to know the file is the real one
+            messagebox.showerror("Update Error",
+                                 "Could not verify the update. Download it from GitHub instead.")
+            self.show_update_label("Update pending")
+            return
         self.downloading = True
         self.show_update_label("Downloading update...")
         target = Path(tempfile.gettempdir()) / "BoxdListSetup.exe"
         threading.Thread(target=self._download_worker,
-                        args=(self.update_url, target), daemon=True).start()
+                        args=(self.update_url, target, self.update_hash), daemon=True).start()
 
     def show_update_label(self, text: str) -> None:
         """Shows the update label on the right with the given text."""
@@ -1703,21 +1732,31 @@ class App(TkinterDnD.Tk):
             return
         self.on_close()
         
-    def _download_worker(self, url: str, target: Path) -> None:
-        ok = download_file(url, target)
+    def _download_worker(self, url: str, target: Path, expected: str) -> None:
+        # "failed": no file, "invalid": file does not match GitHub, "ok": safe to run
+        if not download_file(url, target):
+            result = "failed"
+        elif not verify_file(target, expected):
+            result = "invalid"   # verify_file already deleted it
+        else:
+            result = "ok"
         try:
-            self.after(0, self._on_download_done, ok, target)
+            self.after(0, self._on_download_done, result, target)
         except (RuntimeError, tk.TclError):
             target.unlink(missing_ok=True)   # nobody will run the installer, so remove it
 
-    def _on_download_done(self, ok: bool, target: Path) -> None:
+    def _on_download_done(self, result: str, target: Path) -> None:
         self.downloading = False
-        if ok:
+        if result == "ok":
             self.install_update(target)
+            return
+        if result == "invalid":
+            messagebox.showerror("Update",
+                                 "The update file is damaged or was changed. It was not installed.")
         else:
             messagebox.showerror("Update", "Download failed.")
-            # let the user try again
-            self.show_update_label("Update pending")
+        # let the user try again
+        self.show_update_label("Update pending")
 
     # ----- Filters -----
     def select_decade(self) -> None:

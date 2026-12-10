@@ -16,6 +16,7 @@ import gzip
 import json
 from pathlib import Path
 import http.client
+import hashlib
 
 def movie(name, year="2000", date="2024-01-01", url="https://boxd.it/x"):
     # Small helper to build a movie dict with sensible defaults
@@ -449,6 +450,9 @@ def app(_window, monkeypatch):
     _window._status_job = None
     _window.stop_pulse()
     _window._cells_job = None
+    _window.update_url = None
+    _window.update_hash = None
+    _window.downloading = False
     return _window
     
 def test_warning_when_no_csv(app):
@@ -5459,7 +5463,7 @@ def test_download_worker_closed_window_deletes_the_installer(
     target.write_bytes(b"installer")
     monkeypatch.setattr(boxdlist, "download_file", lambda url, path: True)
     window_is_gone_for(app, monkeypatch, error)
-    app._download_worker("https://x/setup.exe", target)   # must not raise
+    app._download_worker("https://x/setup.exe", target, file_hash(str(target)))   # must not raise
     assert not target.exists()
 
 # ---------- no duplicate requests ----------
@@ -5615,3 +5619,133 @@ def test_prefetch_failed_answers_also_count_for_the_save(app, movies, monkeypatc
     app._on_prefetch_result(movies[0], None)
     app._on_prefetch_result(movies[1], None)
     assert len(saved) == 1
+
+# ---------- find_installer_hash ----------
+HASH = "a" * 64
+
+def setup_asset(digest):
+    # a release with only the installer, with the given digest
+    return {"assets": [{"name": "BoxdListSetup.exe",
+                        "browser_download_url": "https://x/setup.exe",
+                        "digest": digest}]}
+
+def test_find_installer_hash_reads_the_digest():
+    assert boxdlist.find_installer_hash(setup_asset("sha256:" + HASH)) == HASH
+
+def test_find_installer_hash_gives_lowercase():
+    assert boxdlist.find_installer_hash(setup_asset("SHA256:" + "A" * 64)) == HASH
+
+@pytest.mark.parametrize("digest", [
+    None,                        # old release, GitHub had no hash yet
+    "",
+    123,                         # not even text
+    HASH,                        # missing the "sha256:" part
+    "sha512:" + HASH,            # another kind of hash
+    "sha256:" + "a" * 63,        # one character short
+    "sha256:" + "g" * 64,        # "g" is not hex
+])
+def test_find_installer_hash_invalid_digest_returns_none(digest):
+    assert boxdlist.find_installer_hash(setup_asset(digest)) is None
+
+def test_find_installer_hash_ignores_other_files():
+    release = {"assets": [{"name": "other.zip", "digest": "sha256:" + HASH}]}
+    assert boxdlist.find_installer_hash(release) is None
+
+def test_find_installer_hash_without_assets():
+    assert boxdlist.find_installer_hash({}) is None
+
+# ---------- verify_file ----------
+def test_verify_file_keeps_a_matching_file(tmp_path):
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"installer")
+    assert boxdlist.verify_file(path, file_hash(str(path))) is True
+    assert path.exists()
+
+def test_verify_file_deletes_a_file_that_does_not_match(tmp_path):
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"installer")
+    assert boxdlist.verify_file(path, HASH) is False
+    assert not path.exists()
+
+def test_verify_file_without_a_hash_deletes_the_file(tmp_path):
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"installer")
+    assert boxdlist.verify_file(path, None) is False
+    assert not path.exists()
+
+def test_verify_file_missing_file_returns_false(tmp_path):
+    assert boxdlist.verify_file(tmp_path / "missing.exe", HASH) is False
+
+# ---------- the update download is checked ----------
+def capture_download(app, monkeypatch, content=b"installer", ok=True):
+    # Fakes the download and captures what is handed to the main thread
+    def fake(url, target):
+        if ok:
+            target.write_bytes(content)
+        return ok
+    monkeypatch.setattr(boxdlist, "download_file", fake)
+    scheduled = []
+    monkeypatch.setattr(app, "after",
+                        lambda ms, func, *args: scheduled.append((func, args)))
+    return scheduled
+
+def test_download_worker_good_file_is_ok(app, tmp_path, monkeypatch):
+    target = tmp_path / "setup.exe"
+    scheduled = capture_download(app, monkeypatch)
+    expected = hashlib.sha256(b"installer").hexdigest()
+    app._download_worker("https://x/setup.exe", target, expected)
+    assert scheduled == [(app._on_download_done, ("ok", target))]
+    assert target.exists()
+
+def test_download_worker_changed_file_is_deleted(app, tmp_path, monkeypatch):
+    target = tmp_path / "setup.exe"
+    scheduled = capture_download(app, monkeypatch)
+    app._download_worker("https://x/setup.exe", target, HASH)   # wrong hash
+    assert scheduled == [(app._on_download_done, ("invalid", target))]
+    assert not target.exists()
+
+def test_download_worker_failed_download(app, tmp_path, monkeypatch):
+    target = tmp_path / "setup.exe"
+    scheduled = capture_download(app, monkeypatch, ok=False)
+    app._download_worker("https://x/setup.exe", target, HASH)
+    assert scheduled == [(app._on_download_done, ("failed", target))]
+
+def test_changed_file_shows_an_error_and_is_not_installed(app, tmp_path, monkeypatch):
+    errors = []
+    installed = []
+    monkeypatch.setattr(boxdlist.messagebox, "showerror",
+                        lambda *args, **kwargs: errors.append(args))
+    monkeypatch.setattr(app, "install_update", lambda path: installed.append(path))
+    app.downloading = True
+    app._on_download_done("invalid", tmp_path / "setup.exe")
+    assert installed == []
+    assert errors[0][1] == "The update file is damaged or was changed. It was not installed."
+    assert app.downloading is False   # the user can try again
+
+def test_good_file_is_installed(app, tmp_path, monkeypatch):
+    installed = []
+    monkeypatch.setattr(app, "install_update", lambda path: installed.append(path))
+    app._on_download_done("ok", tmp_path / "setup.exe")
+    assert installed == [tmp_path / "setup.exe"]
+
+def test_ask_update_without_a_hash_downloads_nothing(app, monkeypatch):
+    started = fake_threads(monkeypatch)
+    errors = []
+    monkeypatch.setattr(boxdlist.messagebox, "askyesno", lambda *args, **kwargs: True)
+    monkeypatch.setattr(boxdlist.messagebox, "showerror",
+                        lambda *args, **kwargs: errors.append(args))
+    app.update_url = "https://x/setup.exe"
+    app.update_hash = None
+    app.ask_update()
+    assert started == []
+    assert len(errors) == 1
+    assert app.downloading is False
+
+def test_ask_update_sends_the_hash_to_the_worker(app, monkeypatch):
+    started = fake_threads(monkeypatch)
+    monkeypatch.setattr(boxdlist.messagebox, "askyesno", lambda *args, **kwargs: True)
+    app.update_url = "https://x/setup.exe"
+    app.update_hash = HASH
+    app.ask_update()
+    assert started[0].target == app._download_worker
+    assert started[0].args[2] == HASH

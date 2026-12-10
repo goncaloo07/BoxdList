@@ -26,7 +26,7 @@ Import the CSV exported from Letterboxd and see your whole watchlist in one tabl
 - Shows how many films are new each time you import an updated CSV
 - Remembers the last CSV you imported
 - Warns you about malformed rows and films with missing data
-- Checks for new versions on startup and offers to update (The update check only runs in the installed version)
+- Checks for new versions on startup and offers to update. Before installing, it checks that the downloaded file is the same one published on GitHub (SHA256), so a damaged or changed file never runs (the update check only runs in the installed version)
 - Drag and drop a CSV file onto the window to import it
 - Undo the last delete with `Ctrl+Z` (the film goes back to the same place in your CSV)
 
