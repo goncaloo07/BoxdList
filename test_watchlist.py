@@ -2563,6 +2563,31 @@ def test_load_last_csv_without_a_file_starts_no_prefetch(app, tmp_path, monkeypa
                         lambda: str(tmp_path / "missing.csv"))
     app.load_last_csv()
     assert app.executor.submitted == []
+    
+def test_load_last_csv_missing_file_shows_a_message(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(boxdlist, "read_last_path",
+                        lambda: str(tmp_path / "missing.csv"))
+    app.load_last_csv()
+    assert app.status.cget("text") == "Last CSV not found"
+
+def test_load_last_csv_missing_file_message_does_not_clear_itself(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(boxdlist, "read_last_path",
+                        lambda: str(tmp_path / "missing.csv"))
+    app.load_last_csv()
+    # keep=True means no timer was started
+    assert app._status_job is None
+
+def test_load_last_csv_without_a_saved_path_shows_no_message(app, monkeypatch):
+    # first run: nothing was saved, so there is nothing to complain about
+    monkeypatch.setattr(boxdlist, "read_last_path", lambda: None)
+    app.load_last_csv()
+    assert app.status.cget("text") == ""
+
+def test_load_last_csv_with_a_good_file_shows_no_message(app, movies, tmp_path, monkeypatch):
+    path = csv_file(tmp_path, movies)
+    monkeypatch.setattr(boxdlist, "read_last_path", lambda: path)
+    app.load_last_csv()
+    assert app.status.cget("text") == ""
 
 # ---------- closing the app ----------
 def test_on_close_drops_the_queued_requests(app, monkeypatch):

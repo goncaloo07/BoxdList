@@ -1504,12 +1504,17 @@ class App(TkinterDnD.Tk):
     def load_last_csv(self) -> None:
         """On startup, attempts to reload the last used CSV."""
         path = read_last_path()
-        if path and Path(path).is_file():
-            try:
-                self.set_movies(load_movies(path)[0])
-                self.prefetch_details()
-            except (OSError, ValueError, UnicodeDecodeError, csv.Error):
-                pass  # file changed or became invalid: starts empty
+        if not path:
+            return   # first run, nothing was saved yet
+        if not Path(path).is_file():
+            # the file was moved or deleted, so tell the user
+            self.show_status("Last CSV not found", keep=True)
+            return
+        try:
+            self.set_movies(load_movies(path)[0])
+            self.prefetch_details()
+        except (OSError, ValueError, UnicodeDecodeError, csv.Error):
+            pass  # file changed or became invalid: starts empty
 
     def import_csv(self) -> None:
         path = filedialog.askopenfilename(
