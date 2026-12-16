@@ -12,6 +12,8 @@ Import the CSV exported from Letterboxd and see your whole watchlist in one tabl
 - Search by title (ignores case and accents: `amelie` finds *Amélie*)
 - Filter by year range or by decade (the dropdown shows how many films each decade has)
 - Filter by when you added the film (last 7 days, last 30 days or last year)
+- Filter by runtime and by IMDb rating, with a minimum, a maximum or both. For example, films up to 100 minutes with a rating of 7 or more. Films without that data are hidden while the filter is on
+- "Complete only" shows just the films that have a year, a date and a link
 - Remembers the window size, its position and the sort order
 - Random pick from the films currently shown, never repeating the previous one. If you select several films first, it picks only among those (the rest of the group is shown in blue)
 - Select a film to see its genres, runtime, synopsis and IMDb rating. After you import, the details are fetched in the background and saved on your computer, so they load instantly next time
@@ -20,12 +22,12 @@ Import the CSV exported from Letterboxd and see your whole watchlist in one tabl
 - Select several films (drag, `Ctrl+click` or `Shift+click`) to see a list that fits the available space: as many films as possible with their details and IMDb rating, or just the names when there is little room
 - `Enter` and `Delete` work on all the selected films at once
 - Double-click a film (or press `Enter`) to open its Letterboxd page
-- Right-click a film to open its page, copy its name or delete it
-- Delete a film with the `Delete` key or the right-click menu (it asks first, and the film is also removed from your CSV file)
-- Export the films currently shown to a new CSV (handy after filtering)
+- Right-click a film to open its Letterboxd page, open it on IMDb, copy its name or delete it
+- Delete a film with the `Delete` key or the right-click menu (it asks first, and the film is also removed from your CSV file). A copy of your original CSV is kept next to it with a `.bak` ending, for example `watchlist.csv.bak`
+- Export the films currently shown to a new CSV (handy after filtering). A short message tells you how many films were exported
 - Shows how many films are new each time you import an updated CSV
-- Remembers the last CSV you imported
-- Warns you about malformed rows and films with missing data
+- Remembers the last CSV you imported, and tells you at startup if it can no longer be found
+- Warns you about malformed rows, films with missing data and duplicates (the same name and year)
 - Checks for new versions on startup and offers to update. Before installing, it checks that the downloaded file is the same one published on GitHub (SHA256), so a damaged or changed file never runs (the update check only runs in the installed version)
 - Drag and drop a CSV file onto the window to import it
 - Undo the last delete with `Ctrl+Z` (the film goes back to the same place in your CSV)
@@ -79,7 +81,7 @@ There are two ways to get the CSV file:
 
 Then, in BoxdList, click **Import CSV** (or press `Ctrl+O`) and select the file, or just drag the CSV onto the window.
 
-> Deleting a film in BoxdList edits the CSV file you imported. Your Letterboxd watchlist online is not changed.
+> Deleting a film in BoxdList edits the CSV file you imported. Your Letterboxd watchlist online is not changed. If you ever want the original back, use the `.bak` copy next to your CSV.
 
 ## Download
 
