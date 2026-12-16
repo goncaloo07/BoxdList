@@ -5806,3 +5806,140 @@ def test_ask_update_sends_the_hash_to_the_worker(app, monkeypatch):
     app.ask_update()
     assert started[0].target == app._download_worker
     assert started[0].args[2] == HASH
+    
+# ---------- genre menu ----------
+def genre_menu_labels(app):
+    # rebuilds the menu like Tk does when it opens, then reads every label
+    app.update_genre_menu()
+    last = app.genre_menu.index("end")
+    if last is None:
+        return []   # an empty menu has no last entry
+    return [app.genre_menu.entrycget(i, "label") for i in range(last + 1)]
+
+def test_genre_menu_lists_the_genres_sorted(app, movies):
+    app.set_movies(movies)
+    app.details_cache.update(genre_cache(movies))
+    assert genre_menu_labels(app) == ["Comedy", "Crime", "Drama",
+                                      "Romance", "Science Fiction"]
+
+def test_genre_menu_without_details_shows_a_disabled_message(app, movies):
+    app.set_movies(movies)
+    assert genre_menu_labels(app) == ["No genres yet"]
+    assert app.genre_menu.entrycget(0, "state") == "disabled"
+
+def test_genre_menu_keeps_a_genre_that_was_checked(app, movies):
+    app.set_movies(movies)
+    app.details_cache.update(genre_cache(movies))
+    app.update_genre_menu()
+    var = app.genre_vars["Comedy"]
+    var.set(True)
+    app.update_genre_menu()   # the menu is rebuilt every time it opens
+    assert app.genre_vars["Comedy"] is var   # same checkbox, not a new one
+    assert app.genre_vars["Comedy"].get() is True
+
+def test_genre_menu_only_lists_genres_of_the_current_list(app, movies):
+    app.set_movies(movies)
+    # a movie that is not in the list must not add its genre
+    app.details_cache[("Deleted", "1999")] = {"genres": ["Horror"]}
+    app.details_cache.update(genre_cache(movies))
+    assert "Horror" not in genre_menu_labels(app)
+
+# ---------- _on_update_result ----------
+def new_release(tag="v99.0.0"):
+    return {**setup_asset("sha256:" + HASH), "tag_name": tag}
+
+def capture_ask_update(app, monkeypatch):
+    asked = []
+    monkeypatch.setattr(app, "ask_update", lambda: asked.append(1))
+    app.update_version = None
+    return asked
+
+def test_update_result_without_a_release_does_nothing(app, monkeypatch):
+    asked = capture_ask_update(app, monkeypatch)
+    app._on_update_result(None)   # network error or invalid JSON
+    assert asked == []
+    assert app.update_version is None
+
+def test_update_result_with_an_older_version_does_nothing(app, monkeypatch):
+    asked = capture_ask_update(app, monkeypatch)
+    app._on_update_result(new_release("v0.0.1"))
+    assert asked == []
+    assert app.update_version is None
+
+def test_update_result_with_the_same_version_does_nothing(app, monkeypatch):
+    asked = capture_ask_update(app, monkeypatch)
+    app._on_update_result(new_release("v" + boxdlist.APP_VERSION))
+    assert asked == []
+
+def test_update_result_without_a_tag_does_nothing(app, monkeypatch):
+    asked = capture_ask_update(app, monkeypatch)
+    app._on_update_result({"assets": []})   # a release with no tag_name
+    assert asked == []
+
+def test_update_result_with_a_newer_version_saves_the_data_and_asks(app, monkeypatch):
+    asked = capture_ask_update(app, monkeypatch)
+    app._on_update_result(new_release("v99.0.0"))
+    assert app.update_version == "99.0.0"   # the "v" is removed
+    assert app.update_url == "https://x/setup.exe"
+    assert app.update_hash == HASH
+    assert asked == [1]
+
+# ---------- ask_update ----------
+def test_ask_update_answering_no_downloads_nothing(app, monkeypatch):
+    started = fake_threads(monkeypatch)
+    monkeypatch.setattr(boxdlist.messagebox, "askyesno", lambda *a, **k: False)
+    app.update_version = "99.0.0"
+    app.update_url = "https://x/setup.exe"
+    app.update_hash = HASH
+    app.ask_update()
+    assert started == []
+    assert app.downloading is False
+    # the reminder stays on screen, so the user can click it later
+    assert app.update_label.cget("text") == "Update pending"
+    assert app.update_label.winfo_manager() == "pack"
+
+def test_ask_update_answering_yes_starts_the_download(app, monkeypatch):
+    started = fake_threads(monkeypatch)
+    monkeypatch.setattr(boxdlist.messagebox, "askyesno", lambda *a, **k: True)
+    app.update_version = "99.0.0"
+    app.update_url = "https://x/setup.exe"
+    app.update_hash = HASH
+    app.ask_update()
+    assert len(started) == 1
+    assert app.downloading is True
+    assert app.update_label.cget("text") == "Downloading update..."
+
+def test_ask_update_without_a_link_shows_an_error(app, monkeypatch):
+    started = fake_threads(monkeypatch)
+    errors = []
+    monkeypatch.setattr(boxdlist.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(boxdlist.messagebox, "showerror",
+                        lambda *args, **kwargs: errors.append(args))
+    app.update_version = "99.0.0"
+    app.update_url = None
+    app.update_hash = HASH
+    app.ask_update()
+    assert started == []
+    assert errors[0][1] == "Could not find the installer link."
+    assert app.update_label.cget("text") == "Update pending"
+
+def test_ask_update_while_downloading_does_not_ask_again(app, monkeypatch):
+    asked = []
+    monkeypatch.setattr(boxdlist.messagebox, "askyesno",
+                        lambda *a, **k: asked.append(1) or True)
+    app.downloading = True
+    app.ask_update()
+    assert asked == []
+
+def test_failed_download_shows_an_error_and_lets_the_user_try_again(app, tmp_path, monkeypatch):
+    errors = []
+    installed = []
+    monkeypatch.setattr(boxdlist.messagebox, "showerror",
+                        lambda *args, **kwargs: errors.append(args))
+    monkeypatch.setattr(app, "install_update", lambda path: installed.append(path))
+    app.downloading = True
+    app._on_download_done("failed", tmp_path / "setup.exe")
+    assert installed == []
+    assert errors[0][1] == "Download failed."
+    assert app.downloading is False
+    assert app.update_label.cget("text") == "Update pending"
