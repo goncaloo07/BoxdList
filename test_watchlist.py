@@ -676,6 +676,38 @@ def test_export_csv_saves_only_visible_movies(app, movies, tmp_path, monkeypatch
     app.export_csv()
     result, _ = load_movies(str(out))
     assert names(result) == ["Blade Runner"]
+
+def test_export_csv_shows_a_status_message(app, movies, tmp_path, monkeypatch):
+    out = tmp_path / "out.csv"
+    monkeypatch.setattr(boxdlist.filedialog, "asksaveasfilename",
+                        lambda **kwargs: str(out))
+    app.set_movies(movies)
+    app.status.config(text="")
+    app.export_csv()
+    assert app.status.cget("text") == "4 movies exported"
+
+def test_export_csv_with_one_movie_uses_the_singular(app, movies, tmp_path, monkeypatch):
+    out = tmp_path / "out.csv"
+    monkeypatch.setattr(boxdlist.filedialog, "asksaveasfilename",
+                        lambda **kwargs: str(out))
+    app.set_movies(movies)
+    app.search.set("blade")
+    app.update_list()
+    app.status.config(text="")
+    app.export_csv()
+    assert app.status.cget("text") == "1 movie exported"
+
+def test_export_csv_error_shows_no_status_message(app, movies, tmp_path, monkeypatch):
+    monkeypatch.setattr(boxdlist.filedialog, "asksaveasfilename",
+                        lambda **kwargs: str(tmp_path / "out.csv"))
+    def fail(path, items):
+        raise OSError("disk full")
+    monkeypatch.setattr(boxdlist, "save_movies", fail)
+    monkeypatch.setattr(boxdlist.messagebox, "showerror", lambda *a, **k: None)
+    app.set_movies(movies)
+    app.status.config(text="")
+    app.export_csv()
+    assert app.status.cget("text") == ""
     
 def test_export_csv_cancel_does_nothing(app, monkeypatch, movies):
     app.set_movies(movies)

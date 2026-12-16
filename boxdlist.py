@@ -2636,6 +2636,10 @@ class App(TkinterDnD.Tk):
             save_movies(path, self.visible)
         except OSError as error:
             messagebox.showerror("Export Error", str(error))
+            return   # do not show the success message after an error
+        count = len(self.visible)
+        word = "movie" if count == 1 else "movies"
+        self.show_status(f"{count} {word} exported")
         
     def on_close(self) -> None:
         """Saves the sort and window size, then closes the app."""
